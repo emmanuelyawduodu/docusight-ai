@@ -95,7 +95,7 @@ with st.expander("Expand Me"):
 # 1. API Key Input
 api_key = st.text_input("Enter your Mistral API Key", type="password")
 if not api_key:
-    st.info("Please enter your API key to continue.")
+    st.info("Enter your Mistral API key to continue.")
     st.stop()
 
 # Initialize session state variables for persistence
