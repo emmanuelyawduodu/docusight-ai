@@ -1,138 +1,119 @@
+<div align="center">
+
+![DocuSight AI banner](docusight-banner.png)
+
 # DocuSight AI
 
-The **DocuSight OCR App** is a Streamlit-based web application that leverages the [Mistral OCR API](https://docs.mistralai.com/) to extract text from both PDF documents and images. Users can either provide a URL or upload a local file. The app displays the original document (or image) in a preview alongside the extracted OCR results and offers a seamless download option—all without refreshing the page.
+**Turn PDFs and images into clean, searchable text, data tables and exports, with built-in privacy redaction.**
 
-### 🚀 Try the DocuSight OCR App Live!  
+[![Live demo](https://img.shields.io/badge/Live%20demo-Streamlit-2dd4bf?style=for-the-badge&logo=streamlit&logoColor=white)](https://docusight-ai.streamlit.app/)
+![Python](https://img.shields.io/badge/Python-3.10%2B-38bdf8?style=for-the-badge&logo=python&logoColor=white)
+![License](https://img.shields.io/badge/License-MIT-a78bfa?style=for-the-badge)
 
-🔗 **Live Demo:** [DocuSight OCR App](https://docusight-ai.streamlit.app/)  
+Built by **Emmanuel Duodu**
 
-Experience the power of **DocuSight OCR** in action! Upload PDFs or images and extract text seamlessly with this interactive **Streamlit-based OCR app**.  
+</div>
 
-![Docusight OCR App Demo](Emmanuel_Duodu_profile.png)
+---
 
+## Try it in 10 seconds
 
-## Features
+Open the [live app](https://docusight-ai.streamlit.app/) and leave **Demo mode** switched on in the sidebar. Click **Process document** to explore a sample invoice. No account and no API key are needed for the demo.
 
-- **Dual File Support:** Process both PDFs and images.
-- **Multiple Input Methods:** Choose between URL input or local file uploads.
-- **Real-Time Preview:** Display the original file (via an iframe for PDFs or using `st.image` for images).
-- **OCR Extraction:** Get OCR results presented in a clean, two-column layout.
-- **Downloadable Results:** Download the OCR output with a custom HTML link that avoids a full page refresh.
-- **Interactive Interface:** Built with Streamlit for a smooth and interactive user experience.
+To read your own files, switch demo mode off and paste a Mistral API key in the sidebar.
 
-## Installation
+## What it does
 
-### Prerequisites
+DocuSight sends a PDF or image to the [Mistral OCR](https://docs.mistral.ai/capabilities/document/) service and turns the result into something you can use.
 
-- Python 3.7 or later
-- [Streamlit](https://streamlit.io/)
-- [Mistralai Python Client](https://pypi.org/project/mistralai/)
+| Feature | What you get |
+|---|---|
+| **Two inputs** | Upload up to 5 files, or paste web addresses (PDF or image) |
+| **Rendered view** | Headings, lists and layout kept, with a page picker |
+| **Search** | Find a word or phrase, with matches highlighted |
+| **Tables to CSV** | Tables found in the document become data you can download |
+| **Figures** | Embedded images are extracted into a gallery |
+| **Insights** | Top keywords, words per page, reading time |
+| **Privacy scan and redaction** | Finds emails, phone numbers, card numbers and ID-style numbers, and can hide them in the view and in exports |
+| **Export** | Markdown, plain text and JSON per document, or a ZIP of everything |
+| **Demo mode** | A sample document so anyone can try the app without an API key |
 
-### Steps
+## How it works
 
-1. **Clone the Repository:**
-
-   ```bash
-   git clone https://github.com/emmanuelnanaduodu99/docusight-ai.git
-   cd DocuSight-OCR-App
-   ```
-
-2. **Create and Activate a Virtual Environment (Optional but Recommended):**
-
-   On macOS/Linux:
-   ```bash
-   python -m venv venv
-   source venv/bin/activate
-   ```
-
-   On Windows:
-   ```bash
-   python -m venv venv
-   venv\Scripts\activate
-   ```
-
-3. **Install Required Dependencies:**
-
-   Create a `requirements.txt` file (if not already present) with:
-   ```plaintext
-   streamlit
-   mistralai
-   ```
-
-   Then install them:
-   ```
-   pip install -r requirements.txt (installation of the requirements.txt)
-   ```
-
-4. **Set Up Your Mistral API Key:**
-
-   The app requires a Mistral API key. Export your API key as an environment variable:
-
-   - On macOS/Linux:
-     ```
-     export MISTRAL_API_KEY=your_api_key_here
-     ```
-
-   - On Windows (Command Prompt):
-     ```
-     set MISTRAL_API_KEY=your_api_key_here
-     ```
-
-## Usage
-
-To run the app, use the following command:
-
+```text
+Upload or URL  ->  Mistral OCR API  ->  pages (markdown + figures)
+                                          |
+        search / tables / keywords / privacy scan  ->  view + export
 ```
+
+1. The file is read in your session and sent to the Mistral OCR API.
+2. The API returns each page as markdown, plus any extracted figures.
+3. Local code (`ocr_tools.py`) then finds tables, counts keywords, scans for sensitive data and builds the exports.
+
+## Run it locally
+
+You need Python 3.10 or newer.
+
+```bash
+git clone https://github.com/emmanuelnanaduodu99/docusight-ai.git
+cd docusight-ai
+python -m venv venv
+venv\Scripts\activate          # Windows
+# source venv/bin/activate     # macOS / Linux
+pip install -r requirements.txt
 streamlit run main.py
 ```
 
-### How It Works
+Open the address Streamlit prints (usually `http://localhost:8501`).
 
-1. **API Key Entry:**  
-   When you launch the app, you'll be prompted to enter your Mistral API key.
+### API key
 
-2. **File Type & Source Selection:**  
-   Choose whether you want to process a **PDF** or an **Image** and select the source type—either via a URL or by uploading a file.
+Get a key from [Mistral](https://console.mistral.ai/) and paste it into the sidebar. It is used only for your current session and is never written to disk by this app. Never commit a key to GitHub.
 
-3. **Processing:**  
-   Click the **Process** button to send the document to the Mistral OCR API. The app then:
-   - Displays a preview of the document in the left column.
-   - Shows the extracted OCR results in the right column.
-   - Provides a download link for the OCR output.
+## Project structure
 
-4. **Download:**  
-   Click the download link to save the OCR result as a text file without refreshing the page.
+```text
+docusight-ai/
+|-- main.py              # Streamlit app: layout, inputs, results
+|-- theme.py             # Dark teal theme, animated scanner banner, UI helpers
+|-- ocr_tools.py         # API call, table extraction, keywords, redaction, export
+|-- tests/               # Unit tests for ocr_tools.py
+|-- .streamlit/config.toml
+|-- requirements.txt
+`-- docusight-banner.png
+```
 
-## Code Overview
+`ocr_tools.py` has no Streamlit code in it, so the logic can be tested on its own:
 
-- **main.py:**  
-  The main Streamlit application file that contains the logic for:
-  - User input handling (API key, file type, source type)
-  - Document preparation (base64 encoding for local uploads)
-  - Calling the Mistral OCR API
-  - Displaying the preview and OCR results
-  - Providing a custom download link
+```bash
+pip install pytest
+pytest -q
+```
 
-- **README.md:**  
-  This file, which provides detailed instructions and documentation for the project.
+## Privacy and limits
 
-- **requirements.txt:**  
-  A list of the required Python packages.
+- Files you process are sent to Mistral's service to be read. Do not upload documents you are not allowed to share.
+- Redaction uses pattern matching (emails, phone numbers, card-style numbers, ID-style numbers). It catches common formats but is **not guaranteed** to find everything, so review exports before sharing them.
+- Table detection works on tables the OCR returns as markdown; unusual layouts may not be detected.
+- OCR accuracy depends on scan quality. Check important numbers against the original.
+- The maximum file size is 50 MB.
 
-## Contributing
+## Tech stack
 
-Contributions are welcome! If you have suggestions or find issues, please feel free to:
-- Open an issue in the repository.
-- Submit a pull request with improvements or bug fixes.
+Python, [Streamlit](https://streamlit.io/), [Mistral OCR](https://docs.mistral.ai/capabilities/document/), httpx, pandas.
+
+## Roadmap
+
+- Side-by-side comparison of two documents
+- Language detection and translation of the extracted text
+- Saved sessions and shareable result links
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE).
+Released under the [MIT License](LICENSE).
 
-## Acknowledgements
+## Author
 
-- [Streamlit](https://streamlit.io/) for making interactive web app development easy.
-- [Mistralai](https://github.com/emmanuelnanaduodu99) for their powerful OCR API and Python client.
+**Emmanuel Duodu**: [GitHub](https://github.com/emmanuelnanaduodu99)
 
-## Contact
-
+If this project helped you, a star on the repository is appreciated.
