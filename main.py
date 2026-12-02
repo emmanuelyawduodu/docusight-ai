@@ -1,392 +1,219 @@
-import streamlit as st
-import os
-import base64
-import json
+"""DocuSight AI - OCR for PDFs and images with tables, figures, search, privacy redaction and export.
+
+Powered by the Mistral OCR API. Original app idea: AI Anytime's Mistral OCR tutorial.
+Redesigned and extended by Emmanuel Duodu.
+"""
+from __future__ import annotations
+
+import html
 import time
-import httpx
-from typing import Any, cast
 
-# The current app calls the OCR REST endpoint directly via httpx, so a top-level
-# SDK client import is not required here. Newer mistralai releases may expose a
-# namespace package without `from mistralai import Mistral`, which would make the
-# app fail during startup even though the package is installed correctly.
+import pandas as pd
+import streamlit as st
 
-# DocumentURLChunk & ImageURLChunk: try the most specific SDK path first, then
-# fall back to older public import locations.
-try:
-    from mistralai.client.models import DocumentURLChunk, ImageURLChunk  # type: ignore[import]
-    _USE_TYPED_CHUNKS = True
-except ImportError:
-    try:
-        from mistralai import DocumentURLChunk, ImageURLChunk  # type: ignore[import]
-        _USE_TYPED_CHUNKS = True
-    except ImportError:
+import ocr_tools as ot
+import theme
+
+AUTHOR = "Emmanuel Duodu"
+GITHUB_URL = "https://github.com/emmanuelnanaduodu99/docusight-ai"  # edit if your username differs
+MAX_FILES = 5
+
+st.set_page_config(layout="wide", page_title="DocuSight AI | " + AUTHOR, page_icon="🖥️",
+                   initial_sidebar_state="expanded")
+theme.inject_css()
+theme.hero(["Turn any PDF or image into clean, searchable text.",
+            "Tables become data. Figures are extracted.",
+            "Redact emails, phones and card numbers before you export.",
+            "Try the demo, no API key needed."])
+
+# --------------------------------------------------------------------------- sidebar
+with st.sidebar:
+    st.markdown("### 🖥️ DocuSight AI")
+    api_key = st.text_input("Mistral API key", type="password",
+                            help="Used only for this session and sent only to Mistral. Never stored.")
+    demo = st.toggle("Demo mode (no key needed)", value=True, key="demo")
+    include_images = st.checkbox("Extract figures", value=True)
+    redact_on = st.checkbox("Redact sensitive data", value=False,
+                            help="Hides emails, phone numbers, card numbers and ID numbers in the view and in exports.")
+    st.caption("Your files are sent to the Mistral OCR service to be read. Don't upload anything you are not allowed to share.")
+    st.markdown(f"[Source code on GitHub]({GITHUB_URL})")
+
+
+def process_uploads(kind: str, files, api_key: str, include_images: bool) -> list[dict]:
+    docs, bar = [], st.progress(0.0, text="Starting...")
+    for n, f in enumerate(files, 1):
+        raw = f.getvalue()
+        if len(raw) > ot.MAX_BYTES:
+            st.error(f"{f.name} is larger than 50 MB and was skipped.")
+            continue
+        uri = ot.to_data_uri(raw, "application/pdf" if kind == "pdf" else (f.type or "image/png"))
+        bar.progress((n - 1) / len(files), text=f"Reading {f.name} ({n}/{len(files)})...")
+        t0 = time.time()
         try:
-            from mistralai.models import DocumentURLChunk, ImageURLChunk  # type: ignore[import]
-            _USE_TYPED_CHUNKS = True
-        except ImportError:
-            _USE_TYPED_CHUNKS = False
+            resp = ot.call_mistral_ocr(api_key, kind, uri, include_images)
+            docs.append(ot.parse_response(resp, f.name, kind, uri, time.time() - t0))
+        except ValueError as exc:
+            st.error(f"{f.name}: {exc}")
+    bar.progress(1.0, text="Done")
+    return docs
 
 
-def _make_document_url_chunk(url: str) -> Any:
-    """Return a DocumentURLChunk if available, otherwise a plain dict."""
-    if _USE_TYPED_CHUNKS:
-        return DocumentURLChunk(document_url=url)  # type: ignore[call-arg]
-    return {"type": "document_url", "document_url": url}
+def process_urls(kind: str, urls: list[str], api_key: str, include_images: bool) -> list[dict]:
+    docs, bar = [], st.progress(0.0, text="Starting...")
+    for n, u in enumerate(urls, 1):
+        bar.progress((n - 1) / len(urls), text=f"Reading {u[:60]} ({n}/{len(urls)})...")
+        t0 = time.time()
+        try:
+            resp = ot.call_mistral_ocr(api_key, kind, u, include_images)
+            docs.append(ot.parse_response(resp, u.rsplit("/", 1)[-1] or u, kind, u, time.time() - t0))
+        except ValueError as exc:
+            st.error(f"{u}: {exc}")
+    bar.progress(1.0, text="Done")
+    return docs
 
 
-def _make_image_url_chunk(url: str) -> Any:
-    """Return an ImageURLChunk if available, otherwise a plain dict."""
-    if _USE_TYPED_CHUNKS:
-        return ImageURLChunk(image_url=url)  # type: ignore[call-arg]
-    return {"type": "image_url", "image_url": url}
+# --------------------------------------------------------------------------- input
+theme.card("1. Choose a document", '<span class="muted">Upload a file or paste a link. Or switch on demo mode in the sidebar to try a sample.</span>')
+c1, c2 = st.columns(2)
+kind_label = c1.radio("File type", ["PDF", "Image"], horizontal=True)
+source = c2.radio("Source", ["Upload", "URL"], horizontal=True)
+kind = "pdf" if kind_label == "PDF" else "image"
 
-def create_download_link(data: str, filetype: str, filename: str) -> None:
-    b64 = base64.b64encode(data.encode()).decode()
-    href = f'<a href="data:{filetype};base64,{b64}" download="{filename}">Download {filename}</a>'
-    st.markdown(href, unsafe_allow_html=True)
-
-def _chunk_to_dict(document: Any) -> dict:
-    """Convert a typed chunk or plain dict to a JSON-serialisable dict."""
-    if isinstance(document, dict):
-        return document
-    if hasattr(document, "document_url"):
-        return {"type": "document_url", "document_url": document.document_url}
-    if hasattr(document, "image_url"):
-        return {"type": "image_url", "image_url": document.image_url}
-    # Fallback: try __dict__
-    return vars(document)
-
-
-def call_mistral_ocr(api_key: str, document: Any) -> Any:
-    """
-    Call the Mistral OCR API via a direct HTTP request.
-
-    This avoids relying on `client.ocr`, which is not present in all SDK
-    versions, while keeping identical behaviour and response structure.
-    """
-    payload = {
-        "model": "mistral-ocr-latest",
-        "document": _chunk_to_dict(document),
-        "include_image_base64": True,
-    }
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    response = httpx.post(
-        "https://api.mistral.ai/v1/ocr",
-        headers=headers,
-        json=payload,
-        timeout=120,
-    )
-    response.raise_for_status()
-    return response.json()
-
-
-st.set_page_config(layout="wide", page_title="DocuSight AI", page_icon="🖥️")
-st.title("DocuSight AI")
-st.markdown("<h3 style color: white;'>Built by <a href='https://github.com/emmanuelnanaduodu99'>Quant Technologies</a></h3>", unsafe_allow_html=True)
-with st.expander("Expand Me"):
-    st.markdown("""
-    This application allows you to extract information from pdf/image based on Mistral OCR. Built by AI Anytime.
-    """)
-
-# 1. API Key Input
-api_key = st.text_input("Enter your Mistral API Key", type="password")
-if not api_key:
-    st.info("Enter your Mistral API key to continue.")
-    st.stop()
-
-# Initialize session state variables for persistence
-if "ocr_result" not in st.session_state:
-    st.session_state["ocr_result"] = []
-if "preview_src" not in st.session_state:
-    st.session_state["preview_src"] = []
-if "image_bytes" not in st.session_state:
-    st.session_state["image_bytes"] = []
-
-# 2. Choose file type: PDF or Image
-file_type = st.radio("Select file type", ("PDF", "Image"))
-
-# 3. Select source type: URL or Local Upload
-source_type = st.radio("Select source type", ("URL", "Local Upload"))
-
-input_url = ""
-uploaded_files = []
-
-if source_type == "URL":
-    input_url = st.text_area("Enter one or multiple URLs (separate with new lines)")
-else:
-    uploaded_files = st.file_uploader("Upload one or more files", type=["pdf", "jpg", "jpeg", "png"], accept_multiple_files=True)
-
-# 4. Process Button & OCR Handling
-if st.button("Process"):
-    if source_type == "URL" and not input_url.strip():
-        st.error("Please enter at least one valid URL.")
-    elif source_type == "Local Upload" and not uploaded_files:
-        st.error("Please upload at least one file.")
+files, urls = [], []
+if not demo:
+    if source == "Upload":
+        types = ["pdf"] if kind == "pdf" else ["jpg", "jpeg", "png"]
+        files = st.file_uploader(f"Upload up to {MAX_FILES} files", type=types, accept_multiple_files=True) or []
     else:
-        st.session_state["ocr_result"] = []
-        st.session_state["preview_src"] = []
-        st.session_state["image_bytes"] = []
+        urls = [u.strip() for u in st.text_area("One web address per line", height=90,
+                                                placeholder="https://example.com/report.pdf").splitlines() if u.strip()]
+    ready = bool(api_key) and bool(files or urls)
+    if not api_key:
+        st.info("Add your Mistral API key in the sidebar, or turn on demo mode to see the app with a sample document.")
+else:
+    ready = True
+    st.info("Demo mode is on. The sample document below was written for this demo; no key is used.")
 
-        if source_type == "URL":
-            url_sources: list[str] = input_url.split("\n")
-            for url in url_sources:
-                url = url.strip()
-                if not url:
-                    continue
+if st.button("Process document", type="primary", disabled=not ready):
+    if demo:
+        st.session_state["docs"] = [ot.sample_doc()]
+    elif files:
+        st.session_state["docs"] = process_uploads(kind, files[:MAX_FILES], api_key, include_images)
+    else:
+        st.session_state["docs"] = process_urls(kind, urls[:MAX_FILES], api_key, include_images)
 
-                if file_type == "PDF":
-                    document: Any = _make_document_url_chunk(url)
-                    preview_src = url
-                else:
-                    document = _make_image_url_chunk(url)
-                    preview_src = url
 
-                with st.spinner(f"Processing {url}..."):
-                    try:
-                        # ✅ FIX: use direct HTTP call instead of client.ocr.process()
-                        ocr_response = call_mistral_ocr(api_key, document)
-                        time.sleep(1)
+# --------------------------------------------------------------------------- results
+def page_text(doc, page, redact_flag):
+    md = ot.inline_images(page["markdown"], page["images"])
+    return ot.redact(md) if redact_flag else md
 
-                        pages = ocr_response.get("pages", [])
-                        result_text = (
-                            "\n\n".join(
-                                page["markdown"]
-                                for page in pages
-                                if "markdown" in page
-                            )
-                            or "No result found."
-                        )
-                    except Exception as e:
-                        result_text = f"Error extracting result: {e}"
 
-                    st.session_state["ocr_result"].append(result_text)
-                    st.session_state["preview_src"].append(preview_src)
+def render_doc(i: int, doc: dict, redact_flag: bool) -> None:
+    text = ot.redact(doc["text"]) if redact_flag else doc["text"]
+    s = ot.doc_stats(doc)
+    pills = "".join(f'<span class="pill">{x}</span>' for x in [f"{s['pages']} pages", f"{s['words']:,} words",
+                                                                 f"{s['tables']} tables", f"{s['figures']} figures"])
+    if doc["seconds"]:
+        pills += f'<span class="pill ok">{doc["seconds"]}s</span>'
+    if redact_flag:
+        pills += '<span class="pill warn">redacted view</span>'
+    st.markdown(f'<div class="card"><div class="docbar"><div class="docname">📄 {html.escape(doc["name"])}</div><div>{pills}</div></div></div>',
+                unsafe_allow_html=True)
+    left, right = st.columns([1, 1.15])
 
+    with left:
+        st.markdown("**Original**")
+        if doc["kind"] == "demo":
+            st.markdown(f'<div class="paper"><pre style="white-space:pre-wrap;font-family:Georgia,serif;margin:0">'
+                        f'{html.escape(doc["text"])}</pre></div>', unsafe_allow_html=True)
+        elif doc["kind"] == "pdf":
+            st.markdown(f'<iframe src="{html.escape(doc["preview"], quote=True)}" width="100%" height="760" '
+                        f'style="border-radius:14px;border:1px solid rgba(255,255,255,.12);background:#fff"></iframe>',
+                        unsafe_allow_html=True)
         else:
-            for uploaded_file in uploaded_files:
-                file_bytes = uploaded_file.read()
-                mime_type: str = uploaded_file.type
-                file_name: str = uploaded_file.name
+            theme.image(doc["preview"])
 
-                if file_type == "PDF":
-                    encoded_pdf = base64.b64encode(file_bytes).decode("utf-8")
-                    document = _make_document_url_chunk(f"data:application/pdf;base64,{encoded_pdf}")
-                    preview_src = f"data:application/pdf;base64,{encoded_pdf}"
-                else:
-                    encoded_image = base64.b64encode(file_bytes).decode("utf-8")
-                    document = _make_image_url_chunk(f"data:{mime_type};base64,{encoded_image}")
-                    preview_src = f"data:{mime_type};base64,{encoded_image}"
-                    st.session_state["image_bytes"].append(file_bytes)
+    with right:
+        t_render, t_tables, t_figs, t_insight, t_raw = st.tabs(["✨ Rendered", "📊 Tables", "🖼️ Figures", "💡 Insights", "🧾 Raw & JSON"])
 
-                with st.spinner(f"Processing {file_name}..."):
-                    try:
-                        # ✅ FIX: use direct HTTP call instead of client.ocr.process()
-                        ocr_response = call_mistral_ocr(api_key, document)
-                        time.sleep(1)
-
-                        pages = ocr_response.get("pages", [])
-                        result_text = (
-                            "\n\n".join(
-                                page["markdown"]
-                                for page in pages
-                                if "markdown" in page
-                            )
-                            or "No result found."
-                        )
-                    except Exception as e:
-                        result_text = f"Error extracting result: {e}"
-                    st.session_state["ocr_result"].append(result_text)
-                    st.session_state["preview_src"].append(preview_src)
-
-# 5. Display Preview and OCR Results if available
-if st.session_state["ocr_result"]:
-    for idx, result in enumerate(
-        st.session_state["ocr_result"]
-    ):
-        st.markdown(
-            """
-            <div style="
-                background: rgba(255,255,255,0.06);
-                backdrop-filter: blur(10px);
-                border-radius: 20px;
-                padding: 20px;
-                margin-bottom: 30px;
-                border: 1px solid rgba(255,255,255,0.08);
-                box-shadow: 0 8px 32px rgba(0,0,0,0.3);
-            ">
-            """,
-            unsafe_allow_html=True
-        )
-        col1, col2 = st.columns([1, 1])
-        # =====================================================
-        # LEFT PANEL → PREVIEW
-        # =====================================================
-        with col1:
-            st.markdown(
-                f"""
-                <h3 style="
-                    color:#93c5fd;
-                    font-weight:700;
-                ">
-                    📄 Input File {idx+1}
-                </h3>
-                """,
-                unsafe_allow_html=True
-            )
-            if file_type == "PDF":
-                pdf_embed_html = f"""
-                <iframe
-                    src="{st.session_state["preview_src"][idx]}"
-                    width="100%"
-                    height="850"
-                    style="
-                        border-radius:16px;
-                        border:1px solid rgba(255,255,255,0.1);
-                    "
-                ></iframe>
-                """
-                st.markdown(
-                    pdf_embed_html,
-                    unsafe_allow_html=True
-                )
+        with t_render:
+            q1, q2 = st.columns([2, 1])
+            query = q1.text_input("Search in document", key=f"q{i}", placeholder="Type a word or phrase...")
+            options = ["All pages"] + [f"Page {p['index']}" for p in doc["pages"]]
+            pick = q2.selectbox("Show", options, key=f"pg{i}")
+            chosen = doc["pages"] if pick == "All pages" else [p for p in doc["pages"] if f"Page {p['index']}" == pick]
+            joined = "\n\n".join(p["markdown"] for p in chosen)
+            joined = ot.redact(joined) if redact_flag else joined
+            if query:
+                st.caption(f"{ot.search_hits(joined, query)} match(es)")
+                st.markdown(f'<div class="card scroll"><pre style="white-space:pre-wrap;font-family:inherit;margin:0">'
+                            f'{ot.highlight(html.escape(joined), html.escape(query))}</pre></div>', unsafe_allow_html=True)
             else:
-                if (
-                    source_type == "Local Upload"
-                    and st.session_state["image_bytes"]
-                ):
-                    st.image(
-                        st.session_state["image_bytes"][idx],
-                        use_container_width=True
-                    )
-                else:
-                    st.image(
-                        st.session_state["preview_src"][idx],
-                        use_container_width=True
-                    )
-        # =====================================================
-        # RIGHT PANEL → OCR RESULT
-        # =====================================================
-        with col2:
-            st.markdown(
-                f"""
-                <h3 style="
-                    color:#c4b5fd;
-                    font-weight:700;
-                ">
-                     OCR Result {idx+1}
-                </h3>
-                """,
-                unsafe_allow_html=True
-            )
-            # ================= METRICS =================
-            word_count = len(result.split())
-            char_count = len(result)
-            m1, m2 = st.columns(2)
-            with m1:
-                st.metric(
-                    "📝 Words",
-                    word_count
-                )
-            with m2:
-                st.metric(
-                    "🔠 Characters",
-                    char_count
-                )
-            st.markdown("<br>", unsafe_allow_html=True)
+                try:
+                    box = st.container(height=680)
+                except TypeError:
+                    box = st.container()
+                with box:
+                    for p in chosen:
+                        if len(chosen) > 1:
+                            st.caption(f"— Page {p['index']} —")
+                        st.markdown(page_text(doc, p, redact_flag))
 
-            # ================= TABS =================
-            tab1, tab2, tab3 = st.tabs([
-                "✨ Rendered",
-                "📄 Raw Text",
-                "🧾 JSON"
-            ])
-            # ================= RENDERED =================
-            with tab1:
-                st.markdown(
-                    """
-                    <style>
-                    .scrollable-markdown {
-                        max-height: 700px;
-                        overflow-y: auto;
-                        padding: 18px;
-                        border-radius: 14px;
-                        border: 1px solid rgba(255,255,255,0.08);
-                    }
-                    .scrollable-markdown::-webkit-scrollbar {
-                        width: 8px;
-                    }
+        with t_tables:
+            tables = [(p["index"], tb) for p in doc["pages"] for tb in ot.extract_tables(p["markdown"])]
+            if not tables:
+                st.info("No tables were detected in this document.")
+            for n, (pg, df) in enumerate(tables, 1):
+                st.markdown(f"**Table {n}** (page {pg})")
+                shown = df.map(ot.redact) if redact_flag else df
+                theme.table(shown)
+                st.download_button(f"Download table {n} (CSV)", shown.to_csv(index=False), f"table_{n}.csv", "text/csv",
+                                   key=f"csv{i}_{n}")
 
-                    .scrollable-markdown::-webkit-scrollbar-thumb {
-                        background: rgba(255,255,255,0.2);
-                        border-radius: 10px;
-                    }
+        with t_figs:
+            figs = [(p["index"], im) for p in doc["pages"] for im in p["images"] if im["data"]]
+            if not figs:
+                st.info("No figures were extracted. Turn on 'Extract figures' in the sidebar and process again.")
+            cols = st.columns(3)
+            for n, (pg, im) in enumerate(figs):
+                with cols[n % 3]:
+                    theme.image(im["data"], caption=f"Page {pg}: {im['id']}")
 
-                    </style>
-                    """,
-                    unsafe_allow_html=True
-                )
+        with t_insight:
+            kw = ot.keywords(text)
+            theme.card("Top keywords", theme.bars_html(kw, theme.TEAL))
+            per_page = [(f"Page {p['index']}", len(p["markdown"].split())) for p in doc["pages"]]
+            theme.card("Words per page", theme.bars_html(per_page[:20], theme.SKY))
+            found = ot.find_sensitive(doc["text"])
+            if found:
+                chips = "".join(f'<span class="pill warn">{v} {k}</span>' for k, v in found.items())
+                theme.card("Privacy scan", chips + '<div class="muted">Switch on "Redact sensitive data" in the sidebar to hide these.</div>')
+            else:
+                theme.card("Privacy scan", '<span class="pill ok">No emails, phone numbers or card numbers found</span>')
+            st.caption(f"Estimated reading time: {max(1, round(s['words'] / 200))} min")
 
-                st.markdown(
-                    f"""
-                    <div class="scrollable-markdown">
-                        {result}
-                    </div>
-                    """,
-                    unsafe_allow_html=True
-                )
-            # ================= RAW TEXT =================
-            with tab2:
-                st.text_area(
-                    "Raw OCR Output",
-                    result,
-                    height=700
-                )
+        with t_raw:
+            st.text_area("Raw text", text, height=330, key=f"raw{i}")
+            st.json({"name": doc["name"], "stats": s, "text": text[:2000] + ("..." if len(text) > 2000 else "")})
+    d1, d2, d3 = st.columns(3)
+    d1.download_button("Download Markdown", text, f"{doc['name']}.md", "text/markdown", key=f"md{i}")
+    d2.download_button("Download plain text", text, f"{doc['name']}.txt", "text/plain", key=f"txt{i}")
+    d3.download_button("Download JSON", ot.doc_json(doc, text), f"{doc['name']}.json", "application/json", key=f"js{i}")
 
-            # ================= JSON =================
-            with tab3:
-                json_data = json.dumps(
-                    {"ocr_result": result},
-                    ensure_ascii=False,
-                    indent=2
-                )
-                st.json(json.loads(json_data))
-            # ================= DOWNLOAD SECTION =================
-            st.markdown("<br>", unsafe_allow_html=True)
-            st.markdown(
-                """
-                <h4 style="
-                    color:#c4b5fd;
-                    font-weight:600;
-                ">
-                    Export Results
-                </h4>
-                """,
-                unsafe_allow_html=True
-            )
-            d1, d2, d3 = st.columns(3)
-            with d1:
-                create_download_link(
-                    json_data,
-                    "application/json",
-                    f"Output_{idx + 1}.json"
-                )
-            with d2:
-                create_download_link(
-                    result,
-                    "text/plain",
-                    f"Output_{idx + 1}.txt"
-                )
-            with d3:
-                create_download_link(
-                    result,
-                    "text/markdown",
-                    f"Output_{idx + 1}.md"
-                )
-        st.markdown(
-            "</div>",
-            unsafe_allow_html=True
-        )
+
+docs = st.session_state.get("docs") or []
+if docs:
+    st.markdown("### Results")
+    if len(docs) > 1:
+        st.download_button("Download everything (ZIP)", ot.build_zip(docs, redacted=redact_on), "docusight_results.zip",
+                           "application/zip", type="primary")
+    for i, d in enumerate(docs):
+        render_doc(i, d, redact_on)
+else:
+    theme.card("How it works", '<div class="step"><div class="n">1</div><div><b>Pick a file or the demo</b><br><span class="muted">PDFs and images are supported.</span></div></div>'
+               '<div class="step"><div class="n">2</div><div><b>Process</b><br><span class="muted">The Mistral OCR service reads layout, text, tables and figures.</span></div></div>'
+               '<div class="step"><div class="n">3</div><div><b>Explore and export</b><br><span class="muted">Search, redact private data, download tables as CSV, or get everything as a ZIP.</span></div></div>')
+
+st.markdown(f'<div class="foot">Built by {AUTHOR} &nbsp;|&nbsp; Original idea: AI Anytime Mistral OCR tutorial &nbsp;|&nbsp; '
+            f'<a href="{GITHUB_URL}" style="color:#2dd4bf">Source on GitHub</a></div>', unsafe_allow_html=True)
